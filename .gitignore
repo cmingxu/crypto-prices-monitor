@@ -1,0 +1,23 @@
+# Binaries
+/crypto-prices-monitor
+/monitor
+/server
+/dist/
+
+# Node
+web/node_modules/
+web/.vite/
+
+# Build output
+web/tsconfig.tsbuildinfo
+
+# IDE
+.idea/
+.vscode/
+
+# Claude local settings
+.claude/settings.local.json
+
+# Env
+.env
+.env.local
