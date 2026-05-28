@@ -128,6 +128,8 @@ type AggregatedData struct {
 	BitgetFutureTradeTotal      float64
 	HyperliquidFutureTradeTotal float64
 	BinanceSpotTradeTotal       float64
+
+	UniqueExchanges int
 }
 
 type burst struct {
@@ -136,6 +138,11 @@ type burst struct {
 	TradeCount int
 	StartPrice float64
 	EndPrice   float64
+}
+
+type exBurst struct {
+	StartMs int64
+	EndMs   int64
 }
 
 type ExchangeData struct {
@@ -205,6 +212,8 @@ type ExchangeData struct {
 	PolymarketConnected bool
 	PolymarketStatus    string
 
+	currentExchanges map[string]struct{}
+
 	burstActive     bool
 	burstStartMs    int64
 	burstLastMs     int64
@@ -212,6 +221,11 @@ type ExchangeData struct {
 	burstStartPrice float64
 	burstEndPrice   float64
 	bursts          []burst
+
+	exBurstActive bool
+	exBurstStart  int64
+	exBurstLast   int64
+	exBursts      []exBurst
 }
 
 type tradeMsg struct {
@@ -283,6 +297,11 @@ func (e *engine) onTrade(u tradeMsg) {
 		ts = time.Now().UnixMilli()
 	}
 	e.ensureBucketLocked(ts)
+
+	if data.currentExchanges == nil {
+		data.currentExchanges = make(map[string]struct{})
+	}
+	data.currentExchanges["Binance_Future"] = struct{}{}
 
 	data.LastTradePrice = u.Price
 	data.CurrentAgg.TotalPrice += u.Price * float64(u.TradeCount)
@@ -513,6 +532,12 @@ func (e *engine) onExtTrade(u extTradeMsg) {
 	} else if data.CurrentAgg == nil {
 		e.ensureBucketLocked(time.Now().UnixMilli())
 	}
+
+	if data.currentExchanges == nil {
+		data.currentExchanges = make(map[string]struct{})
+	}
+	data.currentExchanges[u.Exchange] = struct{}{}
+
 	switch u.Exchange {
 	case "OKX_Spot":
 		data.CurrentAgg.OkxSpotCount += u.Count
@@ -570,6 +595,7 @@ func (e *engine) onExtTrade(u extTradeMsg) {
 func (e *engine) onTick(now time.Time) {
 	data := e.data
 	data.updateBurstOnTick(now.UnixMilli())
+	data.updateExBurstOnTick(now.UnixMilli())
 
 	e.ensureBucketLocked(now.UnixMilli())
 }
@@ -589,12 +615,17 @@ func (e *engine) ensureBucketLocked(tsMs int64) {
 func (e *engine) rollBucketLocked(bucketStart time.Time) {
 	data := e.data
 	if data.CurrentAgg != nil {
+		if data.currentExchanges != nil {
+			data.CurrentAgg.UniqueExchanges = len(data.currentExchanges)
+		}
 		prev := *data.CurrentAgg
 		data.History = append([]AggregatedData{prev}, data.History...)
 		if len(data.History) > 400 {
 			data.History = data.History[:400]
 		}
 	}
+
+	data.currentExchanges = make(map[string]struct{})
 
 	wavg := calculateWeightedAveragePrice(data)
 
@@ -671,6 +702,7 @@ type apiIntervalRow struct {
 	PolymarketA float64             `json:"polymarketA"`
 	PolymarketB float64             `json:"polymarketB"`
 	PolymarketSlug string             `json:"polymarketSlug"`
+	UniqueExchanges int              `json:"uniqueExchanges"`
 	Venues     map[string]apiVenue `json:"venues"`
 }
 
@@ -694,12 +726,13 @@ type apiVenue struct {
 }
 
 type apiBurst struct {
-	Active        bool    `json:"active"`
-	ActiveTrades  int     `json:"activeTrades"`
-	Bursts5m      int     `json:"bursts5m"`
-	AvgIntervalMs int64   `json:"avgIntervalMs"`
-	LastDiff      float64 `json:"lastDiff"`
-	LastTrades    int     `json:"lastTrades"`
+	Active           bool    `json:"active"`
+	ActiveTrades     int     `json:"activeTrades"`
+	Bursts5m         int     `json:"bursts5m"`
+	AvgIntervalMs    int64   `json:"avgIntervalMs"`
+	LastDiff         float64 `json:"lastDiff"`
+	LastTrades       int     `json:"lastTrades"`
+	BurstIntervals5s int     `json:"burstIntervals5s"`
 }
 
 type apiSnapshot struct {
@@ -747,6 +780,7 @@ func (e *engine) snapshot(now time.Time) apiSnapshot {
 	data := e.data
 	bursts5m, avgInterval := data.burstStats5m(now.UnixMilli())
 	lastDiff, lastTrades := data.lastBurstSummary()
+	burstIntervals5s := data.exBurstCount5s(now.UnixMilli())
 
 	rows := make([]apiIntervalRow, 0, 400)
 	if data.CurrentAgg != nil {
@@ -772,12 +806,13 @@ func (e *engine) snapshot(now time.Time) apiSnapshot {
 		PolymarketConnected: data.PolymarketConnected,
 		PolymarketStatus:    data.PolymarketStatus,
 		Burst: apiBurst{
-			Active:        data.burstActive,
-			ActiveTrades:  data.burstTradeCount,
-			Bursts5m:      bursts5m,
-			AvgIntervalMs: avgInterval,
-			LastDiff:      lastDiff,
-			LastTrades:    lastTrades,
+			Active:           data.burstActive,
+			ActiveTrades:     data.burstTradeCount,
+			Bursts5m:         bursts5m,
+			AvgIntervalMs:    avgInterval,
+			LastDiff:         lastDiff,
+			LastTrades:       lastTrades,
+			BurstIntervals5s: burstIntervals5s,
 		},
 		Rows: rows,
 	}
@@ -790,6 +825,7 @@ func (e *engine) update(now time.Time) apiUpdate {
 	data := e.data
 	bursts5m, avgInterval := data.burstStats5m(now.UnixMilli())
 	lastDiff, lastTrades := data.lastBurstSummary()
+	burstIntervals5s := data.exBurstCount5s(now.UnixMilli())
 
 	var row *apiIntervalRow
 	if data.CurrentAgg != nil {
@@ -813,12 +849,13 @@ func (e *engine) update(now time.Time) apiUpdate {
 		PolymarketConnected: data.PolymarketConnected,
 		PolymarketStatus:    data.PolymarketStatus,
 		Burst: apiBurst{
-			Active:        data.burstActive,
-			ActiveTrades:  data.burstTradeCount,
-			Bursts5m:      bursts5m,
-			AvgIntervalMs: avgInterval,
-			LastDiff:      lastDiff,
-			LastTrades:    lastTrades,
+			Active:           data.burstActive,
+			ActiveTrades:     data.burstTradeCount,
+			Bursts5m:         bursts5m,
+			AvgIntervalMs:    avgInterval,
+			LastDiff:         lastDiff,
+			LastTrades:       lastTrades,
+			BurstIntervals5s: burstIntervals5s,
 		},
 		Row: row,
 	}
@@ -853,6 +890,7 @@ func aggToRow(agg AggregatedData) apiIntervalRow {
 		PolymarketA:  agg.PolymarketA,
 		PolymarketB:  agg.PolymarketB,
 		PolymarketSlug: agg.PolymarketSlug,
+		UniqueExchanges: agg.UniqueExchanges,
 		Venues: map[string]apiVenue{
 			"Binance": {
 				Spot:          ifElsePrice(agg.BinanceSpotCount > 0, agg.BinanceSpotTradeTotal/float64(agg.BinanceSpotCount), agg.BinanceSpot),
@@ -1058,6 +1096,103 @@ func (d *ExchangeData) updateBurstOnTick(nowMs int64) {
 		}
 		d.bursts = next
 	}
+}
+
+func rollingUniqueExchanges(data *ExchangeData) int {
+	seen := make(map[string]struct{})
+
+	add := func(agg *AggregatedData) {
+		if agg.Count > 0 {
+			seen["Binance_Future"] = struct{}{}
+		}
+		if agg.BinanceSpotCount > 0 {
+			seen["Binance_Spot"] = struct{}{}
+		}
+		if agg.OkxSpotCount > 0 {
+			seen["OKX_Spot"] = struct{}{}
+		}
+		if agg.OkxFutureCount > 0 {
+			seen["OKX_Future"] = struct{}{}
+		}
+		if agg.BybitSpotCount > 0 {
+			seen["Bybit_Spot"] = struct{}{}
+		}
+		if agg.BybitFutureCount > 0 {
+			seen["Bybit_Future"] = struct{}{}
+		}
+		if agg.GateSpotCount > 0 {
+			seen["Gate_Spot"] = struct{}{}
+		}
+		if agg.GateFutureCount > 0 {
+			seen["Gate_Future"] = struct{}{}
+		}
+		if agg.BitgetSpotCount > 0 {
+			seen["Bitget_Spot"] = struct{}{}
+		}
+		if agg.BitgetFutureCount > 0 {
+			seen["Bitget_Future"] = struct{}{}
+		}
+		if agg.HyperliquidFutureCount > 0 {
+			seen["Hyperliquid_Future"] = struct{}{}
+		}
+	}
+
+	if data.CurrentAgg != nil {
+		add(data.CurrentAgg)
+	}
+	for i := 0; i < len(data.History) && i < 6; i++ {
+		add(&data.History[i])
+	}
+
+	return len(seen)
+}
+
+func (d *ExchangeData) updateExBurstOnTick(nowMs int64) {
+	exCnt := rollingUniqueExchanges(d)
+
+	if exCnt >= 3 {
+		if !d.exBurstActive {
+			d.exBurstActive = true
+			d.exBurstStart = nowMs
+		}
+		d.exBurstLast = nowMs
+	} else {
+		if d.exBurstActive {
+			d.exBursts = append(d.exBursts, exBurst{
+				StartMs: d.exBurstStart,
+				EndMs:   d.exBurstLast,
+			})
+			d.exBurstActive = false
+		}
+	}
+
+	// garbage collect bursts older than 5 seconds
+	const window5s int64 = 5000
+	cutoff := nowMs - window5s
+	if len(d.exBursts) > 0 && d.exBursts[0].EndMs < cutoff {
+		next := make([]exBurst, 0, len(d.exBursts))
+		for _, b := range d.exBursts {
+			if b.EndMs >= cutoff {
+				next = append(next, b)
+			}
+		}
+		d.exBursts = next
+	}
+}
+
+func (d *ExchangeData) exBurstCount5s(nowMs int64) int {
+	const window5s int64 = 5000
+	cutoff := nowMs - window5s
+	count := 0
+	for _, b := range d.exBursts {
+		if b.EndMs >= cutoff {
+			count++
+		}
+	}
+	if d.exBurstActive && d.exBurstStart >= cutoff {
+		count++
+	}
+	return count
 }
 
 func (d *ExchangeData) burstStats5m(nowMs int64) (int, int64) {

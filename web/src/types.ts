@@ -31,6 +31,7 @@ export type IntervalRow = {
   polymarketA?: number;
   polymarketB?: number;
   polymarketSlug?: string;
+  uniqueExchanges: number;
   venues: Record<string, Venue>;
 };
 
@@ -41,6 +42,7 @@ export type BurstInfo = {
   avgIntervalMs: number;
   lastDiff: number;
   lastTrades: number;
+  burstIntervals5s: number;
 };
 
 export type SnapshotHeader = {

@@ -4,7 +4,7 @@ import type { EChartsOption } from "echarts";
 import { useCryptoData } from "../hooks/useCryptoData";
 import type { IntervalRow } from "../types";
 
-const WINDOW_MS = 5_000;
+const WINDOW_MS = 30_000;
 const HISTORY_MS = 30_000;
 const windowPct = (WINDOW_MS / HISTORY_MS) * 100;
 
@@ -34,7 +34,6 @@ export default function ChartPage() {
   const [history, setHistory] = useState<IntervalRow[]>([]);
   const [paused, setPaused] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
-  const [showBidAsk, setShowBidAsk] = useState(true);
   const pausedRef = useRef(false);
   const chartRef = useRef<ReactECharts | null>(null);
   const [dzStart, setDzStart] = useState(100 - windowPct);
@@ -118,14 +117,21 @@ export default function ChartPage() {
     const times = sampled.map((r) => formatTime(r.tsMs));
     const bncPrices = sampled.map((r) => clampPrice(r.avgPrice));
     const wavgPrices = sampled.map((r) => (r.wavgPrice ? clampPrice(r.wavgPrice) : null));
-    const tradeCounts = sampled.map((r) => r.tradeCount);
-    const tradeSizes = sampled.map((r) => r.totalSize);
+    const tradeCounts = sampled.map((r, i) => {
+      let sum = 0;
+      for (let j = Math.max(0, i - 6); j <= i; j++) sum += sampled[j].tradeCount;
+      return sum;
+    });
+    const tradeSizes = sampled.map((r, i) => {
+      let sum = 0;
+      for (let j = Math.max(0, i - 6); j <= i; j++) sum += sampled[j].totalSize;
+      return sum;
+    });
     const polymarketAs = sampled.map((r) => (r.polymarketA != null ? r.polymarketA : null));
     const polymarketBs = sampled.map((r) => (r.polymarketB != null ? r.polymarketB : null));
-    const askPcts = sampled.map((r) => (r.askPct > 0 ? r.askPct : null));
     const exchangeCounts = sampled.map((r, i) => {
       const seen = new Set<string>();
-      for (let j = Math.max(0, i - 4); j <= i; j++) {
+      for (let j = Math.max(0, i - 6); j <= i; j++) {
         for (const [name, v] of Object.entries(sampled[j].venues)) {
           if ((v.spotCount ?? 0) > 0) seen.add(`${name}_Spot`);
           if ((v.futureCount ?? 0) > 0) seen.add(`${name}_Future`);
@@ -134,16 +140,109 @@ export default function ChartPage() {
       return seen.size;
     });
     const maxExchanges = Math.max(1, ...exchangeCounts);
-    const scatterData = sampled.map((r, i) => {
-      const v = exchangeCounts[i];
-      if (v < 3) return null;
-      const t = v / maxExchanges;
-      const r_ = Math.round(252 + t * (127 - 252));
-      const g = Math.round(165 + t * (29 - 165));
-      const b = Math.round(165 + t * (29 - 165));
-      const y = sampled[i].tradeCount;
-      return { value: y, exchangeCount: v, itemStyle: { color: `rgb(${r_},${g},${b})` } };
+    const makeScatter = (minCount: number) =>
+      sampled.map((r, i) => {
+        const v = exchangeCounts[i];
+        if (v < minCount) return null;
+        const t = v / maxExchanges;
+        const r_ = Math.round(252 + t * (127 - 252));
+        const g = Math.round(165 + t * (29 - 165));
+        const b = Math.round(165 + t * (29 - 165));
+        const y = sampled[i].tradeCount;
+        return { value: y, exchangeCount: v, itemStyle: { color: `rgb(${r_},${g},${b})` } };
+      });
+    const scatterAll = makeScatter(1);   // chart1: all trade counts > 0
+    const scatterGt2 = makeScatter(3);   // chart2: only trade counts > 2
+
+    // bubble: acc trade size * unique exchange count (both ~70ms rolling)
+    const bubbleData = sampled.map((r, i) => {
+      const sz = tradeSizes[i] * exchangeCounts[i];
+      return sz > 0 ? sz : null;
     });
+    const maxBubble = Math.max(1, ...bubbleData.filter((v): v is number => v != null));
+
+    // Burst/5s: count contiguous bursts where rolling unique exchanges >= 3 (same as Ex(all) logic)
+    // Also compute rolling counts for background highlighting
+    const rollingExCounts: number[] = [];
+    const burstIntervals5s = sampled.map((_, i) => {
+      const windowStart = Math.max(0, i - 500);
+      // Compute rolling unique exchange count (7-bucket window) for each position
+      const rollingCounts: number[] = [];
+      for (let j = windowStart; j <= i; j++) {
+        const seen = new Set<string>();
+        const lookback = Math.max(0, j - 6);
+        for (let k = lookback; k <= j; k++) {
+          const r = sampled[k];
+          for (const [name, v] of Object.entries(r.venues)) {
+            if ((v.spotCount ?? 0) > 0) seen.add(`${name}_Spot`);
+            if ((v.futureCount ?? 0) > 0) seen.add(`${name}_Future`);
+          }
+        }
+        rollingCounts.push(seen.size);
+      }
+      // Store the rolling count at this point (for background regions)
+      if (i === 0) {
+        // first pass: compute rolling counts for the full visible range
+      }
+      // Detect contiguous bursts (rolling count >= 3 = burst)
+      let bursts = 0;
+      let inBurst = false;
+      for (const cnt of rollingCounts) {
+        if (cnt >= 3 && !inBurst) {
+          bursts++;
+          inBurst = true;
+        } else if (cnt < 3) {
+          inBurst = false;
+        }
+      }
+      return bursts;
+    });
+
+    // Compute rolling exchange count at each point (7-bucket window) for background regions
+    for (let i = 0; i < sampled.length; i++) {
+      const seen = new Set<string>();
+      const lookback = Math.max(0, i - 6);
+      for (let k = lookback; k <= i; k++) {
+        const r = sampled[k];
+        for (const [name, v] of Object.entries(r.venues)) {
+          if ((v.spotCount ?? 0) > 0) seen.add(`${name}_Spot`);
+          if ((v.futureCount ?? 0) > 0) seen.add(`${name}_Future`);
+        }
+      }
+      rollingExCounts.push(seen.size);
+    }
+
+    // Find contiguous burst regions for background highlighting
+    const burstColors = [
+      "rgba(251, 191, 36, 0.12)",
+      "rgba(52, 211, 153, 0.12)",
+      "rgba(96, 165, 250, 0.12)",
+      "rgba(244, 114, 182, 0.12)",
+      "rgba(167, 139, 250, 0.12)",
+    ];
+    const burstRegions: Array<{ start: number; end: number; color: string }> = [];
+    let regionStart = -1;
+    let colorIdx = 0;
+    for (let i = 0; i < rollingExCounts.length; i++) {
+      if (rollingExCounts[i] >= 3 && regionStart < 0) {
+        regionStart = i;
+      } else if (rollingExCounts[i] < 3 && regionStart >= 0) {
+        burstRegions.push({
+          start: regionStart,
+          end: i - 1,
+          color: burstColors[colorIdx % burstColors.length],
+        });
+        colorIdx++;
+        regionStart = -1;
+      }
+    }
+    if (regionStart >= 0) {
+      burstRegions.push({
+        start: regionStart,
+        end: rollingExCounts.length - 1,
+        color: burstColors[colorIdx % burstColors.length],
+      });
+    }
 
     const labelInterval = Math.max(1, Math.floor(times.length / 8) - 1);
 
@@ -162,20 +261,18 @@ export default function ChartPage() {
             const val = p.value;
             if (val == null) continue;
             const label =
-              p.seriesName === "Trades" || p.seriesName === "Size" || p.seriesName === "Exchanges"
+              p.seriesName === "Trades" || p.seriesName === "Size" || p.seriesName === "Ex (all)" || p.seriesName === "Ex (>2)" || p.seriesName === "Bubble" || p.seriesName === "Burst/5s"
                 ? `${val}`
                 : p.seriesName === "Poly A" || p.seriesName === "Poly B"
                   ? `${(val * 100).toFixed(1)}%`
-                  : p.seriesName === "Best Ask"
-                    ? `${val.toFixed(1)}%`
-                    : formatPrice(val);
+                  : formatPrice(val);
             html += `<div>${p.marker} ${p.seriesName}: <strong>${label}</strong></div>`;
           }
           return html;
         },
       },
       legend: {
-        data: ["Binance Futures", "Weighted Avg", "Poly A", "Poly B", "Best Ask", "Trades", "Size", "Exchanges"],
+        data: ["Binance Futures", "Weighted Avg", "Poly A", "Poly B", "Ex (all)", "Trades", "Size", "Ex (>2)", "Bubble", "Burst/5s"],
         top: 4,
         left: 8,
         textStyle: { fontSize: 10 },
@@ -243,6 +340,18 @@ export default function ChartPage() {
         },
         {
           type: "value",
+          gridIndex: 0,
+          name: "Ex",
+          nameTextStyle: { fontSize: 10 },
+          axisLabel: { fontSize: 9 },
+          splitLine: { show: false },
+          min: 0,
+          max: 50,
+          position: "right",
+          offset: 40,
+        },
+        {
+          type: "value",
           gridIndex: 1,
           name: "Trades",
           nameTextStyle: { fontSize: 10 },
@@ -259,18 +368,7 @@ export default function ChartPage() {
           axisLabel: { fontSize: 9 },
           splitLine: { show: false },
           min: 0,
-        },
-        {
-          type: "value",
-          gridIndex: 0,
-          name: "Ask %",
-          nameTextStyle: { fontSize: 10 },
-          axisLabel: { fontSize: 9, formatter: (v: number) => `${v.toFixed(0)}%` },
-          splitLine: { show: false },
-          min: 0,
-          max: 100,
-          position: "right",
-          offset: 50,
+          max: 4,
         },
       ],
       dataZoom: [
@@ -332,42 +430,36 @@ export default function ChartPage() {
           symbol: "none",
           lineStyle: { width: 1.5, color: "#ec4899", type: "dashed" },
         },
-        ...(showBidAsk
-          ? ([
-              {
-                name: "Best Ask",
-                type: "line",
-                xAxisIndex: 0,
-                yAxisIndex: 4,
-                data: askPcts,
-                smooth: false,
-                symbol: "none",
-                lineStyle: { width: 1.5, color: "#ef4444", type: "dotted" as const },
-              },
-            ] as const)
-          : []),
         {
           name: "Trades",
           type: "bar",
           xAxisIndex: 1,
-          yAxisIndex: 2,
+          yAxisIndex: 3,
           data: tradeCounts,
           itemStyle: { color: "rgba(99, 102, 241, 0.5)" },
+          markArea: {
+            silent: true,
+            label: { show: false },
+            data: burstRegions.map((r) => [
+              { xAxis: times[r.start], itemStyle: { color: r.color } },
+              { xAxis: times[r.end] },
+            ]),
+          },
         },
         {
           name: "Size",
           type: "bar",
           xAxisIndex: 1,
-          yAxisIndex: 3,
+          yAxisIndex: 4,
           data: tradeSizes,
           itemStyle: { color: "rgba(239, 68, 68, 0.4)" },
         },
         {
-          name: "Exchanges",
+          name: "Ex (all)",
           type: "scatter",
-          xAxisIndex: 1,
+          xAxisIndex: 0,
           yAxisIndex: 2,
-          data: scatterData,
+          data: scatterAll,
           symbolSize: 6,
           label: {
             show: true,
@@ -379,9 +471,50 @@ export default function ChartPage() {
             },
           },
         },
+        {
+          name: "Ex (>2)",
+          type: "scatter",
+          xAxisIndex: 1,
+          yAxisIndex: 3,
+          data: scatterGt2,
+          symbolSize: 6,
+          label: {
+            show: true,
+            position: "top",
+            fontSize: 8,
+            formatter: (p: any) => {
+              const val = p.data?.exchangeCount ?? 0;
+              return val > 0 ? `${val}` : "";
+            },
+          },
+        },
+        {
+          name: "Bubble",
+          type: "scatter",
+          xAxisIndex: 1,
+          yAxisIndex: 3,
+          data: bubbleData.map((v) => (v != null ? 0 : null)),
+          symbolSize: (_val: any, params: any) => {
+            const v = bubbleData[params.dataIndex];
+            if (v == null) return 0;
+            return 4 + (v / maxBubble) * 20;
+          },
+          itemStyle: { color: "rgba(234, 179, 8, 0.6)" },
+          label: { show: false },
+        },
+        {
+          name: "Burst/5s",
+          type: "line",
+          xAxisIndex: 1,
+          yAxisIndex: 3,
+          data: burstIntervals5s,
+          smooth: false,
+          symbol: "none",
+          lineStyle: { width: 1.5, color: "#f97316" },
+        },
       ],
     };
-  }, [history, paused, dzStart, dzEnd, showBidAsk]);
+  }, [history, paused, dzStart, dzEnd]);
 
   return (
     <div className="flex h-screen flex-col bg-background">
@@ -405,17 +538,6 @@ export default function ChartPage() {
           {paused && (
             <span className="text-xs font-medium text-amber-500">PAUSED</span>
           )}
-          <button
-            onClick={() => setShowBidAsk((v) => !v)}
-            className={`text-xs px-1.5 py-0.5 rounded border transition-colors ${
-              showBidAsk
-                ? "border-green-500/50 text-green-600 bg-green-500/10"
-                : "border-border text-muted-foreground"
-            }`}
-            title="Toggle Best Ask line"
-          >
-            Ask
-          </button>
         </div>
         <div className="flex items-center gap-3 text-xs text-muted-foreground">
           <span>
@@ -446,7 +568,11 @@ export default function ChartPage() {
               {header?.polymarketSlug || header?.polymarketStatus || "no market"}
             </span>
           </span>
-          <span>Rolling 5s window</span>
+          <span>
+            Burst/5s:{" "}
+            <strong className="text-foreground">{header?.burst.burstIntervals5s ?? "—"}</strong>
+          </span>
+          <span>Rolling 30s window</span>
           <button
             onClick={() => setShowInfo((v) => !v)}
             className="ml-1 inline-flex h-5 w-5 items-center justify-center rounded-full border border-border text-xs text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
@@ -463,10 +589,11 @@ export default function ChartPage() {
             <div><span className="font-medium text-foreground">Binance Futures</span> — last trade price from Binance USDT-M futures stream</div>
             <div><span className="font-medium text-foreground">Weighted Avg</span> — median-filtered (1% band) equal-weight avg of all exchange spot+future prices</div>
             <div><span className="font-medium text-foreground">Poly A/Ask</span> — best bid and best ask on the YES token from Polymarket CLOB (0–1 probability)</div>
-            <div><span className="font-medium text-foreground">Trades</span> — count of Binance futures trades in each 10ms bucket</div>
-            <div><span className="font-medium text-foreground">Size</span> — total traded quantity (base asset) in each 10ms bucket</div>
-            <div><span className="font-medium text-foreground">Exchanges</span> — unique (exchange, market) pairs with ≥1 trade in a rolling ~50ms window</div>
-            <div><span className="font-medium text-foreground">Best Ask</span> — aggregated ask volume % across all exchange order books</div>
+            <div><span className="font-medium text-foreground">Trades</span> — count of Binance futures trades, rolling ~70ms window</div>
+            <div><span className="font-medium text-foreground">Size</span> — total traded quantity (base asset), rolling ~70ms window</div>
+            <div><span className="font-medium text-foreground">Ex (all)</span> — all unique (exchange, market) pairs with ≥1 trade, rolling ~70ms (top grid)</div>
+            <div><span className="font-medium text-foreground">Ex ({'>'}2)</span> — unique (exchange, market) pairs with ≥1 trade, only when count &gt; 2 (bottom grid)</div>
+        <div><span className="font-medium text-foreground">Burst/5s</span> — count of contiguous bursts (rolling 7-bucket unique exchange count ≥ 3) in the trailing 5-second window</div>
           </div>
         </div>
       )}
